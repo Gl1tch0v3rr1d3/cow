@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""A tiny terminal cow that wanders, dances, and reacts to local music."""
+
+import argparse
+import atexit
+import curses
+import math
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+VERSION = "1.0.0"
+RATE = 8000
+FRAME_SAMPLES = 2048
+HUD_ROWS = 2
+
+# Every pose uses the same footprint so the cow never jumps sideways as it animates.
+POSES = {
+    "idle": (
+        r"       ^__^",
+        r"       (oo)\_______",
+        r"       (__)\       )\/\\",
+        r"           ||----w |",
+        r"           ||     ||",
+    ),
+    "blink": (
+        r"       -__-",
+        r"       (oo)\_______",
+        r"       (__)\       )\/\\",
+        r"           ||----w |",
+        r"           ||     ||",
+    ),
+    "step_a": (
+        r"       ^__^",
+        r"       (oo)\_______",
+        r"       (__)\       )\/\\",
+        r"        /  ||----w |",
+        r"       /   ||     ||",
+    ),
+    "step_b": (
+        r"       ^__^",
+        r"       (oo)\_______",
+        r"       (__)\       )\/\\",
+        r"           ||----w |",
+        r"            ||     ||",
+    ),
+    "dance_a": (
+        r"       \^__^/",
+        r"       (^^)\_______",
+        r"       (__)\       )\/\\",
+        r"        \  ||----w |",
+        r"         \_||     ||",
+    ),
+    "dance_b": (
+        r"        ^__^",
+        r"     *  (oo)\_______  *",
+        r"       (__)\       )\/\\",
+        r"       _/  ||----w |",
+        r"          ||     ||",
+    ),
+    "hop": (
+        r"        ^__^",
+        r"        (^^)\_______",
+        r"     *  (__)\       )\/\\  *",
+        r"          ||----w |",
+        r"         _||     ||_",
+    ),
+}
+SPRITE_WIDTH = max(len(line) for pose in POSES.values() for line in pose)
+SPRITE_HEIGHT = max(len(pose) for pose in POSES.values())
+
+
+def media_title():
+    """Return a title from a playing MPRIS player, if playerctl is available."""
+    if not shutil.which("playerctl"):
+        return ""
+    try:
+        result = subprocess.run(
+            ["playerctl", "-a", "metadata", "--format", "{{status}}|{{artist}}|{{title}}"],
+            capture_output=True,
+            text=True,
+            timeout=0.4,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in result.stdout.splitlines():
+        fields = line.split("|", 2)
+        if len(fields) == 3 and fields[0].strip().casefold() == "playing":
+            artist, title = (part.strip() for part in fields[1:])
+            return " — ".join(value for value in (artist, title) if value) or "Music is playing"
+    return ""
+
+
+def list_monitors():
+    """List PulseAudio/PipeWire sink monitor names (playback output, not microphones)."""
+    try:
+        result = subprocess.run(
+            ["pactl", "list", "short", "sources"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode:
+        return []
+    monitors = []
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and ".monitor" in fields[1]:
+            monitors.append(fields[1])
+    return monitors
+
+
+class AudioAnalyzer:
+    """Capture a playback monitor and estimate dominant pitch and beat tempo locally."""
+
+    def __init__(self, requested_monitor=None):
+        self.monitor_name = requested_monitor
+        self.note = ""
+        self.bpm = 0
+        self.message = "Starting playback monitor..."
+        self.running = True
+        self.lock = threading.Lock()
+        self.process = None
+        self.rms_history = []
+        self.beat_times = []
+        self.last_onset = 0.0
+        self.notes = []
+        self.thread = threading.Thread(target=self._capture, name="cow-audio", daemon=True)
+        self.thread.start()
+
+    def _set_message(self, message):
+        with self.lock:
+            self.message = message
+
+    def _capture(self):
+        if not shutil.which("pactl") or not shutil.which("pw-record"):
+            self._set_message("Audio needs pactl and pw-record; movement still works")
+            return
+        monitors = list_monitors()
+        monitor = self.monitor_name or (monitors[0] if monitors else None)
+        if not monitor:
+            self._set_message("No playback monitor found; audio analysis is off")
+            return
+        self.monitor_name = monitor
+        try:
+            self.process = subprocess.Popen(
+                ["pw-record", "--target", monitor, "--raw", "--rate", str(RATE),
+                 "--channels", "1", "--format", "s16", "-"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            self._set_message("Listening to playback output locally")
+            while self.running and self.process.poll() is None:
+                chunk = self.process.stdout.read(FRAME_SAMPLES * 2)
+                if len(chunk) != FRAME_SAMPLES * 2:
+                    break
+                self._analyze(chunk)
+        except (OSError, subprocess.SubprocessError):
+            self._set_message("Could not open playback monitor; movement still works")
+        finally:
+            if self.running:
+                self._set_message("Playback monitor stopped; movement still works")
+
+    def _analyze(self, chunk):
+        samples = struct.unpack("<" + "h" * FRAME_SAMPLES, chunk)
+        average = sum(samples) / FRAME_SAMPLES
+        values = [sample - average for sample in samples]
+        rms = math.sqrt(sum(value * value for value in values) / FRAME_SAMPLES)
+        note = self._pitch(values, rms)
+        self._tempo(rms)
+        with self.lock:
+            if note:
+                self.notes.append(note)
+                self.notes = self.notes[-5:]
+                # Smooth one-frame pitch changes; show the most frequent recent estimate.
+                self.note = max(set(self.notes), key=self.notes.count)
+            elif rms < 70:
+                self.note = ""
+
+    @staticmethod
+    def _pitch(values, rms):
+        if rms < 110:
+            return ""
+        low_lag, high_lag = RATE // 850, RATE // 70
+        best_lag, best_corr = 0, 0.0
+        # Decimation keeps the autocorrelation light enough for a small terminal tool.
+        for lag in range(low_lag, high_lag + 1):
+            corr = sum(values[index] * values[index - lag]
+                       for index in range(lag, FRAME_SAMPLES, 2))
+            if corr > best_corr:
+                best_lag, best_corr = lag, corr
+        if not best_lag:
+            return ""
+        frequency = RATE / best_lag
+        midi = round(69 + 12 * math.log2(frequency / 440.0))
+        if not 28 <= midi <= 100:
+            return ""
+        names = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+        return f"{names[midi % 12]}{midi // 12 - 1}"
+
+    def _tempo(self, rms):
+        now = time.monotonic()
+        if self.last_onset and now - self.last_onset > 2.5:
+            # Drop the old estimate after playback stops or goes quiet.
+            self.beat_times.clear()
+            self.last_onset = 0.0
+        previous = self.rms_history[-12:]
+        baseline = sum(previous) / len(previous) if previous else 0
+        self.rms_history.append(rms)
+        self.rms_history = self.rms_history[-24:]
+        # A sharp loudness rise is a lightweight onset estimate, not beat tracking software.
+        if len(previous) >= 5 and rms > max(220, baseline * 1.55) and now - self.last_onset >= 0.28:
+            if self.last_onset:
+                interval = now - self.last_onset
+                if 0.30 <= interval <= 1.20:
+                    self.beat_times.append(interval)
+                    self.beat_times = self.beat_times[-6:]
+            self.last_onset = now
+        bpm = 0
+        if len(self.beat_times) >= 2:
+            bpm = round(60 / (sum(self.beat_times) / len(self.beat_times)))
+            if bpm < 50:
+                bpm *= 2
+            elif bpm > 180:
+                bpm = round(bpm / 2)
+        with self.lock:
+            self.bpm = bpm
+
+    def snapshot(self):
+        with self.lock:
+            return self.note, self.bpm, self.message
+
+    def close(self):
+        self.running = False
+        process = self.process
+        if process and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+def draw_line(screen, row, text, attr=0):
+    height, width = screen.getmaxyx()
+    if 0 <= row < height and width > 1:
+        try:
+            screen.addnstr(row, 0, text, width - 1, attr)
+        except curses.error:
+            pass
+
+
+def run_screen(screen, no_audio=False, requested_monitor=None):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    screen.nodelay(True)
+    screen.keypad(True)
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_YELLOW, -1)
+        cow_attr = curses.color_pair(1) | curses.A_BOLD
+    except curses.error:
+        cow_attr = curses.A_BOLD
+
+    analyzer = None if no_audio else AudioAnalyzer(requested_monitor)
+    if analyzer:
+        atexit.register(analyzer.close)
+    x = y = 0
+    dx, dy = 1, 1
+    step = 0
+    last_step = time.monotonic()
+    last_title_check = 0.0
+    title = ""
+    try:
+        while True:
+            now = time.monotonic()
+            height, width = screen.getmaxyx()
+            note, bpm, audio_message = analyzer.snapshot() if analyzer else ("", 0, "Audio analysis disabled")
+            if now - last_title_check >= 0.8:
+                title = media_title()
+                last_title_check = now
+
+            # Higher tempo makes the cow take steps more often. Keep the pace bounded.
+            move_interval = max(0.09, min(0.28, 18 / bpm)) if bpm else 0.14
+            if now - last_step >= move_interval:
+                usable_width = max(0, width - SPRITE_WIDTH - 1)
+                usable_height = max(0, height - HUD_ROWS - SPRITE_HEIGHT - 1)
+                if usable_width:
+                    x += dx
+                    if x <= 0 or x >= usable_width:
+                        dx *= -1
+                        x = min(max(x, 0), usable_width)
+                    if random.random() < 0.025:
+                        dx *= -1
+                if usable_height:
+                    y += dy
+                    if y <= 0 or y >= usable_height:
+                        dy *= -1
+                        y = min(max(y, 0), usable_height)
+                    if random.random() < 0.06:
+                        dy *= -1
+                step += 1
+                last_step = now
+
+            key = screen.getch()
+            if key in (ord("q"), ord("Q"), 27, 3):
+                break
+
+            screen.erase()
+            if title:
+                draw_line(screen, 0, "Now playing: " + title, curses.A_BOLD)
+            else:
+                draw_line(screen, 0, "Cow Out Now  |  music-reactive terminal cow", curses.A_BOLD)
+            if analyzer:
+                pitch_text = "Pitch: " + (note or "--") + "   Tempo: " + (f"{bpm} BPM" if bpm else "listening")
+                draw_line(screen, 1, pitch_text + "   |   " + audio_message)
+            else:
+                draw_line(screen, 1, "Audio analysis disabled   |   q / Esc: quit")
+
+            if height >= HUD_ROWS + SPRITE_HEIGHT + 1:
+                if bpm:
+                    pose = ("dance_a", "dance_b", "hop", "step_a")[step % 4]
+                elif step % 32 in (0, 1):
+                    pose = "blink"
+                else:
+                    pose = ("step_a", "step_b")[step % 2] if step % 5 == 0 else "idle"
+                top = HUD_ROWS + y
+                for row, line in enumerate(POSES[pose]):
+                    screen_row = top + row
+                    if 0 <= screen_row < height - 1 and x < width:
+                        try:
+                            screen.addnstr(screen_row, x, line, min(len(line), width - x - 1), cow_attr)
+                        except curses.error:
+                            pass
+            elif height > 2:
+                draw_line(screen, 2, "Enlarge the terminal to see the whole cow.")
+            draw_line(screen, height - 1, "q / Esc: quit" + ("   |   Run --help for options" if height > 4 else ""), curses.A_DIM)
+            screen.refresh()
+            time.sleep(0.015)
+    finally:
+        if analyzer:
+            analyzer.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="A terminal cow that wanders and reacts to local music.")
+    parser.add_argument("--no-audio", action="store_true", help="disable playback audio analysis")
+    parser.add_argument("--monitor", help="choose a playback monitor source by name")
+    parser.add_argument("--list-monitors", action="store_true", help="list playback monitor source names and exit")
+    parser.add_argument("--version", action="version", version=f"cow-out-now {VERSION}")
+    args = parser.parse_args()
+
+    if args.list_monitors:
+        monitors = list_monitors()
+        if monitors:
+            print("Playback monitors:")
+            print("\n".join(f"  {name}" for name in monitors))
+        else:
+            print("No playback monitors found. Check that PipeWire/PulseAudio is running.", file=sys.stderr)
+            return 1
+        return 0
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        print("Run cow-out-now inside an interactive terminal.", file=sys.stderr)
+        return 2
+    try:
+        curses.wrapper(run_screen, args.no_audio, args.monitor)
+    except curses.error as error:
+        print(f"Could not initialize the terminal display: {error}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
